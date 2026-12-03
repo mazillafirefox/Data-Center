@@ -685,8 +685,8 @@ body.pm-dragging{user-select:none}
      PATCH — a fix or a tweak to what is already there
    The build stamp below stays the tiebreaker: it always moves forward, so the
    "this page is out of date" check compares that rather than the version. */
-const VERSION='2.4.6';
-const BUILD='2026-11-04 23:10';
+const VERSION='2.5.0';
+const BUILD='2026-12-03 10:20';
 const verNum=v=>String(v||'').split('.').map(n=>+n||0);
 /* -1, 0 or 1 — a plain string compare would put 1.10.0 before 1.9.0 */
 function verCmp(a,b){ const x=verNum(a), y=verNum(b);
@@ -7549,6 +7549,7 @@ function pageData(){
   <div class="card"><div class="body" style="display:flex;gap:10px;flex-wrap:wrap">
     <button class="btn" id="saveNow">Save now</button>
     <button class="btn pri" id="expJson">Download JSON backup</button>
+    <button class="btn" id="dsBackupAll">Download everything…</button>
     <button class="btn" id="impJson">Import JSON</button>
     <button class="btn dgr" id="resetDb">Reset to original workbook</button>
     <input type="file" id="fileIn" accept="application/json" style="display:none">
@@ -9346,6 +9347,226 @@ function rowsFromFile(key,name,text){
   return {cols,rows};
 }
 const dl=(blob,name)=>{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href);};
+/* A large archive is still being read out of the blob when the click returns,
+   so its URL is held for a while instead of being revoked on the spot. */
+const dlBig=(blob,name)=>{const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+  a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);};
+
+/* ---------------------------------------------------------------------------
+   A small ZIP writer. No library: one more CDN script is one more thing that
+   can be blocked on the day the backup is actually needed. Deflate comes from
+   CompressionStream where the browser has it (iOS 16.4 and newer, every current
+   desktop); anywhere else each file is stored uncompressed, which still opens
+   everywhere — a bigger archive beats no archive.
+--------------------------------------------------------------------------- */
+const crc32=(()=>{ const t=new Uint32Array(256);
+  for(let i=0;i<256;i++){ let c=i; for(let k=0;k<8;k++) c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1); t[i]=c>>>0; }
+  return b=>{ let c=0xFFFFFFFF; for(let i=0;i<b.length;i++) c=t[(c^b[i])&255]^(c>>>8); return (c^0xFFFFFFFF)>>>0; };
+})();
+async function deflateRaw(bytes){
+  if(typeof CompressionStream!=='function') return null;
+  try{ const st=new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(st).arrayBuffer()); }
+  catch(e){ return null; }
+}
+
+/* ---------------------------------------------------------------------------
+   One archive that can rebuild the whole thing from nothing:
+
+     index.html          the app, fetched from the server rather than read out
+                         of the live DOM, so it is the original file
+     data/…json          every record, the same content the JSON button writes
+     files/…             the real bytes behind every attachment and signature.
+                         The records only ever hold a path into the bucket, so a
+                         JSON backup on its own restores paths pointing nowhere.
+     users.json          who may sign in and with what role (a separate table,
+                         so it is not in the records export)
+     schema/…sql         the tables, rules and views, to run before importing
+     RESTORE.txt         the order to put it back in
+
+   What it cannot reach: the Supabase logins themselves (passwords live in the
+   auth schema, behind the service key) — users.json lists who to recreate.
+--------------------------------------------------------------------------- */
+async function bucketList(prefix){
+  const out=[];
+  for(let offset=0;;){
+    const r=await fetch(`${Files.base()}/object/list/${Files.bucket()}`,{
+      method:'POST',headers:Store.headers(),
+      body:JSON.stringify({prefix,limit:100,offset,sortBy:{column:'name',order:'asc'}})});
+    if(!r.ok) throw new Error('HTTP '+r.status+' listing '+(prefix||'/'));
+    const rows=await r.json();
+    for(const it of rows){
+      const path=prefix?prefix+'/'+it.name:it.name;
+      /* Supabase reports a folder as a row with no id and no metadata */
+      if(it.id==null) out.push(...await bucketList(path));
+      else out.push(path);
+    }
+    if(rows.length<100) break;
+    offset+=rows.length;
+  }
+  return out;
+}
+
+async function downloadEverything(btn){
+  const enc=new TextEncoder(), stamp=dISO(new Date());
+  const say=t=>{ if(btn) btn.textContent=t; };
+  const entries=[], log=[], warn=[];
+  const label=btn?btn.textContent:'';
+  if(btn) btn.disabled=true;
+  try{
+    /* 1 — the app */
+    say('Saving the app…');
+    if(location.protocol==='file:'){
+      warn.push('index.html  — skipped: a page opened from disk cannot read its own source. Run this from the published address.');
+    }else{
+      try{
+        const src=await (await fetch(location.href,{cache:'no-store'})).text();
+        entries.push({name:'index.html',bytes:enc.encode(src)});
+        log.push(`index.html                    ${(src.length/1048576).toFixed(2)} MB   app version ${VERSION}`);
+      }catch(e){ warn.push('index.html  — could not be fetched: '+String(e.message||e).slice(0,80)); }
+    }
+
+    /* 2 — the records */
+    say('Saving the records…');
+    const json=JSON.stringify(DB,null,2);
+    entries.push({name:`data/ziemer-data-${stamp}.json`,bytes:enc.encode(json)});
+    const counted=LISTS.reduce((n,k)=>n+((DB[k]||[]).length||0),0);
+    log.push(`data/ziemer-data-${stamp}.json   ${counted} records`);
+
+    /* 3 — the schema */
+    entries.push({name:'schema/ziemer-workspace.sql',bytes:enc.encode(SQL_SCHEMA)});
+    log.push('schema/ziemer-workspace.sql');
+
+    /* 4 — the accounts */
+    if(Store.remote&&Store.cfg.url){
+      say('Saving the accounts…');
+      try{
+        const r=await fetch(Store.cfg.url.replace(/\/+$/,'')+'/rest/v1/ziemer_users?select=id,email,name,role',
+          {headers:Store.headers()});
+        if(r.ok){ const u=await r.json();
+          entries.push({name:'users.json',bytes:enc.encode(JSON.stringify(u,null,2))});
+          log.push(`users.json                    ${u.length} account(s)`);
+        } else warn.push('users.json  — HTTP '+r.status+' (an admin account can read this table)');
+      }catch(e){ warn.push('users.json  — '+String(e.message||e).slice(0,80)); }
+    }
+
+    /* 5 — the files behind the paths */
+    if(Files.on()){
+      say('Listing the files…');
+      let paths=[];
+      try{ paths=await bucketList(''); }
+      catch(e){ warn.push('files  — could not list the bucket: '+String(e.message||e).slice(0,80)); }
+      let done=0, bytes=0;
+      for(const path of paths){
+        say(`Files ${done+1}/${paths.length}…`);
+        try{
+          const r=await fetch(`${Files.base()}/object/${Files.bucket()}/${encodeURI(path)}`,
+            {headers:Store.headers({Accept:'*/*'})});
+          if(!r.ok){ warn.push('files/'+path+'  — HTTP '+r.status); continue; }
+          const b=new Uint8Array(await r.arrayBuffer());
+          entries.push({name:'files/'+path,bytes:b});
+          bytes+=b.length; done++;
+        }catch(e){ warn.push('files/'+path+'  — '+String(e.message||e).slice(0,60)); }
+      }
+      log.push(`files/                        ${done} of ${paths.length} file(s), ${(bytes/1048576).toFixed(2)} MB`);
+    }else{
+      warn.push('files  — this browser is not connected to the shared database, so the bucket could not be read.');
+    }
+
+    /* 6 — how to put it back */
+    const readme=
+`Ziemer Data Center — backup taken ${new Date().toLocaleString()}
+App version ${VERSION}   workspace "${Store.cfg.ws||'(none)'}"
+
+WHAT IS HERE
+${log.map(l=>'  '+l).join('\n')}
+${warn.length?'\nNOT IN THIS ARCHIVE\n'+warn.map(l=>'  '+l).join('\n')+'\n':''}
+PUTTING IT BACK
+
+1. Database
+   Create a Supabase project, open SQL Editor and run, in this order:
+     ziemer-database-setup.sql
+     ziemer-database-records.sql
+     ziemer-database-auth.sql
+     ziemer-database-presence.sql
+   schema/ziemer-workspace.sql in this archive is the older single-document
+   table and is kept only so an old export can still be read.
+
+2. Accounts
+   Passwords are not in here and cannot be: they live in Supabase's own auth
+   schema. Recreate each login under Authentication > Users, then put the rows
+   from users.json back into the ziemer_users table so everyone keeps the role
+   they had. Make yourself admin first or the import in step 4 is refused.
+
+3. The app
+   Publish index.html. Open it, go to Data, and fill in the database URL and
+   key, or drop ziemer-config.json next to it.
+
+4. The records
+   Data > Import JSON, choose data/ziemer-data-*.json, then
+   "Send this browser's copy to the server".
+
+5. The files
+   Upload the whole files/ folder into the "ziemer-files" bucket in Storage,
+   keeping the folder names exactly as they are. The records store a path into
+   this bucket, so a changed path is a broken attachment.
+
+CHECK IT WORKED
+   Open a service visit that had a signature and a document that had a file.
+   If both appear, the archive went back cleanly.
+`;
+    entries.push({name:'RESTORE.txt',bytes:enc.encode(readme)});
+
+    say('Packing…');
+    const blob=await zipBlob(entries);
+    dlBig(blob,`ziemer-backup-${stamp}.zip`);
+    toast(`Backup downloaded — ${entries.length} item(s), ${(blob.size/1048576).toFixed(1)} MB`
+      +(warn.length?` · ${warn.length} left out, see RESTORE.txt`:''));
+  }catch(e){
+    toast('Backup failed: '+String(e.message||e).slice(0,120));
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent=label||'Download everything'; }
+  }
+}
+
+async function zipBlob(entries){          /* [{name, bytes}] -> Blob */
+  const enc=new TextEncoder(), parts=[], dir=[]; let off=0;
+  const d=new Date();
+  const tm=((d.getHours()<<11)|(d.getMinutes()<<5)|(d.getSeconds()>>1))&0xFFFF;
+  const dt=((((d.getFullYear()-1980)&0x7F)<<9)|((d.getMonth()+1)<<5)|d.getDate())&0xFFFF;
+  for(const e of entries){
+    const name=enc.encode(e.name), raw=e.bytes, crc=crc32(raw);
+    let body=await deflateRaw(raw), method=8;
+    if(!body||body.length>=raw.length){ body=raw; method=0; }
+    const h=new DataView(new ArrayBuffer(30));
+    h.setUint32(0,0x04034b50,true); h.setUint16(4,20,true);
+    h.setUint16(6,0x800,true);                       /* names are UTF-8 */
+    h.setUint16(8,method,true); h.setUint16(10,tm,true); h.setUint16(12,dt,true);
+    h.setUint32(14,crc,true); h.setUint32(18,body.length,true); h.setUint32(22,raw.length,true);
+    h.setUint16(26,name.length,true);
+    parts.push(new Uint8Array(h.buffer),name,body);
+    dir.push({name,crc,csize:body.length,size:raw.length,method,off});
+    off+=30+name.length+body.length;
+  }
+  const cdAt=off;
+  for(const e of dir){
+    const h=new DataView(new ArrayBuffer(46));
+    h.setUint32(0,0x02014b50,true); h.setUint16(4,20,true); h.setUint16(6,20,true);
+    h.setUint16(8,0x800,true); h.setUint16(10,e.method,true);
+    h.setUint16(12,tm,true); h.setUint16(14,dt,true);
+    h.setUint32(16,e.crc,true); h.setUint32(20,e.csize,true); h.setUint32(24,e.size,true);
+    h.setUint16(28,e.name.length,true);
+    h.setUint32(42,e.off,true);
+    parts.push(new Uint8Array(h.buffer),e.name);
+    off+=46+e.name.length;
+  }
+  const z=new DataView(new ArrayBuffer(22));
+  z.setUint32(0,0x06054b50,true);
+  z.setUint16(8,dir.length,true); z.setUint16(10,dir.length,true);
+  z.setUint32(12,off-cdAt,true); z.setUint32(16,cdAt,true);
+  parts.push(new Uint8Array(z.buffer));
+  return new Blob(parts,{type:'application/zip'});
+}
 
 /* ─── events ─── */
 document.addEventListener('click',e=>{
@@ -9781,6 +10002,7 @@ document.addEventListener('click',e=>{
   if(e.target.closest('#btnTheme')){ theme=theme==='dark'?'light':'dark'; document.documentElement.dataset.theme=theme;
     Store.set('ziemer:theme',theme); render(); return; }
   if(e.target.id==='btnAdd'){ openForm(page); return; }
+  if(e.target.id==='dsBackupAll'){ downloadEverything(e.target); return; }
   if(e.target.id==='btnExport'||e.target.id==='expJson'){ dl(new Blob([JSON.stringify(DB,null,2)],{type:'application/json'}),'ziemer-data-'+new Date().toISOString().slice(0,10)+'.json'); toast('Backup downloaded'); return; }
   if(/^ds(Test|Load|Push)$/.test(e.target.id||'')){
     const mode=e.target.id.slice(2).toLowerCase();      /* test | load | push */
