@@ -638,13 +638,32 @@ body.pm-dragging{user-select:none}
      the width it is given. Left alone on a fine pointer, where the desktop
      calendar affordance depends on the native appearance. */
   input[type=date],input[type=month],input[type=time],input[type=datetime-local]{
-    -webkit-appearance:none;appearance:none;min-width:0;max-width:100%}
+    -webkit-appearance:none;appearance:none;min-width:0;max-width:100%
   .fld input[type=date],.fld input[type=month],.fld input[type=time]{width:100%}
   input[type=date]::-webkit-date-and-time-value{text-align:left;margin:0}
   input[type=date]::-webkit-datetime-edit{padding:0}
   /* a whole date at 16px needs more than the 104px the other table inputs take */
   table.lines input[type=date]{width:128px}
 }
+}
+
+/* Too little height left to size a dialog to it: the body stops shrinking at a
+   height that still shows real content, the overlay scrolls to reach the rest,
+   and Save stays pinned to the bottom of the strip instead of sitting below the
+   fold. Not inside a width query, because a tablet in landscape is wide and
+   short — the width of the screen says nothing about the room a keyboard left. */
+:root[data-strip] .ov{padding:6px 8px}
+:root[data-strip] .modal{max-height:100%;display:flex;flex-direction:column}
+/* the body takes whatever the header and footer leave, and scrolls inside it;
+   min-height:0 is what lets a flex item shrink below its content */
+:root[data-strip] .modal .body{flex:1 1 auto;min-height:0;max-height:none;padding:12px 14px}
+/* every pixel of trim here is a pixel the form gets back — except the buttons,
+   which keep their full touch height: on a strip this short, hitting Save is the
+   thing people struggle with most, and shrinking it to win six pixels of form
+   would trade away the very problem this is meant to fix */
+:root[data-strip] .modal header{padding:8px 14px}
+:root[data-strip] .modal header h3{font-size:15px}
+:root[data-strip] .modal footer{padding:8px 14px}
 </style>
 
 <div class="app">
@@ -685,8 +704,8 @@ body.pm-dragging{user-select:none}
      PATCH — a fix or a tweak to what is already there
    The build stamp below stays the tiebreaker: it always moves forward, so the
    "this page is out of date" check compares that rather than the version. */
-const VERSION='2.5.0';
-const BUILD='2026-12-03 10:20';
+const VERSION='2.5.1';
+const BUILD='2026-12-09 10:30';
 const verNum=v=>String(v||'').split('.').map(n=>+n||0);
 /* -1, 0 or 1 — a plain string compare would put 1.10.0 before 1.9.0 */
 function verCmp(a,b){ const x=verNum(a), y=verNum(b);
@@ -8085,8 +8104,15 @@ addEventListener('scroll',cbxReplace,true);
    and the 100vh fallback is what has always been used. */
 function setVVH(){ const v=window.visualViewport;
   const h=(v&&matchMedia('(pointer:coarse)').matches)?Math.round(v.height):0;
-  if(h) document.documentElement.style.setProperty('--vvh',h+'px');
-  else document.documentElement.style.removeProperty('--vvh'); }
+  const el=document.documentElement;
+  if(h) el.style.setProperty('--vvh',h+'px');
+  else el.style.removeProperty('--vvh');
+  /* A tablet in landscape is wide but short once the keyboard is up: the strip
+     left over can be barely 300px, and a dialog sized strictly to it becomes a
+     four-row peephole with its buttons below the fold. The width of the screen
+     says nothing about this, so the marker goes on the height that is actually
+     left, and the dialog rules key off it. */
+  el.toggleAttribute('data-strip', !!h && h<520); }
 setVVH();
 addEventListener('resize',setVVH); addEventListener('orientationchange',setVVH);
 /* Keeping a focused field on the strip of screen the keyboard leaves. A dialog's
