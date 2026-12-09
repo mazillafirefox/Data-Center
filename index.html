@@ -704,8 +704,8 @@ body.pm-dragging{user-select:none}
      PATCH — a fix or a tweak to what is already there
    The build stamp below stays the tiebreaker: it always moves forward, so the
    "this page is out of date" check compares that rather than the version. */
-const VERSION='2.5.1';
-const BUILD='2026-12-09 10:30';
+const VERSION='2.5.2';
+const BUILD='2026-12-09 11:15';
 const verNum=v=>String(v||'').split('.').map(n=>+n||0);
 /* -1, 0 or 1 — a plain string compare would put 1.10.0 before 1.9.0 */
 function verCmp(a,b){ const x=verNum(a), y=verNum(b);
@@ -8102,8 +8102,11 @@ addEventListener('scroll',cbxReplace,true);
    keyboard. --vvh carries the height that is really on screen so the dialog can be
    sized to it. Left unset on a fine pointer, where there is no keyboard to allow for
    and the 100vh fallback is what has always been used. */
+let vvhApplied=-1, vvhTimer=0;
 function setVVH(){ const v=window.visualViewport;
   const h=(v&&matchMedia('(pointer:coarse)').matches)?Math.round(v.height):0;
+  if(h===vvhApplied) return false;
+  vvhApplied=h;
   const el=document.documentElement;
   if(h) el.style.setProperty('--vvh',h+'px');
   else el.style.removeProperty('--vvh');
@@ -8112,9 +8115,30 @@ function setVVH(){ const v=window.visualViewport;
      four-row peephole with its buttons below the fold. The width of the screen
      says nothing about this, so the marker goes on the height that is actually
      left, and the dialog rules key off it. */
-  el.toggleAttribute('data-strip', !!h && h<520); }
+  el.toggleAttribute('data-strip', !!h && h<520);
+  return true; }
+
+/* The keyboard does not arrive all at once. It slides up over a few hundred
+   milliseconds and the viewport reports every step of the way, so acting on each
+   one means re-laying out the whole form dozens of times and yanking the scroll
+   after every single one — which is exactly what reads as the form bouncing
+   while you are trying to type in it. Nothing is done until the viewport has
+   held still for a moment; then the layout follows once and the field is eased
+   into view once. */
+function settleViewport(){
+  clearTimeout(vvhTimer);
+  vvhTimer=setTimeout(()=>{
+    /* Resizing the dialog and putting the field back in view happen in the same
+       breath, so the form repositions once instead of snapping to the new height
+       and then sliding — two separate motions are what reads as a bounce. */
+    setVVH();
+    const a=document.activeElement;
+    if(a&&a.closest&&a.closest('.ov')) keepInView(a,roomFor(a));
+    cbxReplace();
+  },110);
+}
 setVVH();
-addEventListener('resize',setVVH); addEventListener('orientationchange',setVVH);
+addEventListener('resize',settleViewport); addEventListener('orientationchange',settleViewport);
 /* Keeping a focused field on the strip of screen the keyboard leaves. A dialog's
    body is sized from --vvh, so the moment the keyboard opens it loses a third of
    its height and whatever has focus can drop out of sight below the fold. The
@@ -8151,8 +8175,9 @@ function keepInView(el,room){
   for(let n=el.parentNode;n&&n!==document.body&&Math.abs(left)>1;n=n.parentNode){
     if(n.scrollHeight<=n.clientHeight+2) continue;
     const was=n.scrollTop;
-    n.scrollTop=Math.max(0,Math.min(n.scrollHeight-n.clientHeight,was+left));
-    left-=n.scrollTop-was;
+    const to=Math.max(0,Math.min(n.scrollHeight-n.clientHeight,was+left));
+    n.scrollTop=to;
+    left-=to-was;
   }
 }
 const roomFor=el=>el&&el.classList&&el.classList.contains('cbx-input')?236:0;
@@ -8160,14 +8185,13 @@ const roomFor=el=>el&&el.classList&&el.classList.contains('cbx-input')?236:0;
 addEventListener('focusin',e=>{ const a=e.target;
   if(!a||!a.closest||!a.closest('.ov')) return;
   if(!matchMedia('(pointer:coarse)').matches) return;
-  [140,360,700].forEach(t=>setTimeout(()=>{
-    if(document.activeElement===a){ keepInView(a,roomFor(a)); cbxReplace(); } },t));
+  settleViewport();            /* one correction, once the keyboard has settled */
 });
 if(window.visualViewport){
-  visualViewport.addEventListener('resize',()=>{ setVVH();
-    const a=document.activeElement;
-    if(a&&a.closest&&a.closest('.ov')) keepInView(a,roomFor(a));
-    cbxReplace(); });
+  /* the open dropdown is re-placed on every step so it stays glued to its field —
+     that is a cheap move of one absolutely positioned box, not a reflow — while
+     the dialog's own layout waits for the viewport to stop changing */
+  visualViewport.addEventListener('resize',()=>{ cbxReplace(); settleViewport(); });
   visualViewport.addEventListener('scroll',cbxReplace); }
 let wasNarrow=matchMedia('(max-width:620px)').matches;
 addEventListener('resize',()=>{ cbxReplace();
@@ -8236,7 +8260,7 @@ function enhanceSelects(root){
       if(!matchMedia('(pointer:coarse)').matches) inp.select();
       render('');
       requestAnimationFrame(place); setTimeout(place,120);
-      [320,650].forEach(t=>setTimeout(()=>{ keepInView(inp,236); place(); },t)); });
+      settleViewport(); });   /* the one correction, after the keyboard settles */
     inp.addEventListener('input',()=>render(inp.value));
     inp.addEventListener('keydown',e=>{
       if(e.key==='ArrowDown'){ e.preventDefault(); idx=Math.min(items.length-1,idx+1); paint(); }
